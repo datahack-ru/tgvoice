@@ -1,0 +1,8 @@
+target/
+# models are large binary assets; keep unpacked models local
+models/*.tzf
+models/*.onnx
+models/*.tpar
+models/*.bin
+models/*.gz
+*.pcm

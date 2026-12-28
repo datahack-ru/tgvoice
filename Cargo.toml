@@ -1,0 +1,18 @@
+[package]
+name = "tgvoice"
+version = "0.1.0"
+edition = "2024"
+description = "Offline voice dictation and Telegram voice-message transcription powered by TinyASR"
+repository = "https://github.com/datahack-ru/tgvoice"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+tinyasr = { path = "tinyasr" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
