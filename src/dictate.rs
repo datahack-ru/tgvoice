@@ -4,23 +4,49 @@
 //! copies the text to the clipboard and pastes with Ctrl+V through ydotool (or xdotool).
 
 use crate::{Engine, resolve_models_dir};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
 const RATE: usize = 16_000;
 const MIN_SAMPLES: usize = RATE * 3 / 10; // ignore accidental double-taps
 
-fn state_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+fn state_dir() -> Result<PathBuf, String> {
+    let base = match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => match std::env::var_os("HOME") {
+            Some(v) if !v.is_empty() => PathBuf::from(v).join(".local/state"),
+            _ => return Err("neither XDG_RUNTIME_DIR nor HOME is set".into()),
+        },
+    };
     let dir = base.join("tgvoice");
-    let _ = fs::create_dir_all(&dir);
-    dir
+    #[cfg(unix)]
+    {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        let md = fs::symlink_metadata(&dir)
+            .map_err(|e| format!("cannot inspect {}: {e}", dir.display()))?;
+        if !md.is_dir() {
+            return Err(format!("{} is not a directory", dir.display()));
+        }
+        let self_uid = fs::metadata("/proc/self").ok().map(|m| m.uid());
+        if self_uid.is_some_and(|u| md.uid() != u) {
+            return Err(format!("{} is not owned by this user", dir.display()));
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot secure {}: {e}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    Ok(dir)
 }
 
 fn notify(summary: &str, body: &str) {
@@ -43,7 +69,8 @@ fn alive(pid: u32) -> bool {
 }
 
 fn read_pid() -> Option<u32> {
-    fs::read_to_string(state_dir().join("dictate.pid"))
+    let dir = state_dir().ok()?;
+    fs::read_to_string(dir.join("dictate.pid"))
         .ok()?
         .trim()
         .parse()
@@ -67,7 +94,7 @@ fn preview(text: &str, max_chars: usize) -> String {
 }
 
 fn start() -> Result<(), String> {
-    let dir = state_dir();
+    let dir = state_dir()?;
     let pcm = dir.join("dictate.pcm");
     let pidfile = dir.join("dictate.pid");
     let _ = fs::remove_file(&pcm);
@@ -80,7 +107,7 @@ fn start() -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
-    let child = match parecord {
+    let mut child = match parecord {
         Ok(c) => c,
         Err(_) => Command::new("arecord")
             .args(["-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1"])
@@ -91,7 +118,18 @@ fn start() -> Result<(), String> {
             .spawn()
             .map_err(|e| format!("no recorder found (parecord or arecord): {e}"))?,
     };
-    fs::write(&pidfile, child.id().to_string()).map_err(|e| format!("cannot write pid: {e}"))?;
+    let mut pf = match OpenOptions::new().write(true).create_new(true).open(&pidfile) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = child.kill();
+            return Err(format!("cannot write pid: {e}"));
+        }
+    };
+    if let Err(e) = pf.write_all(child.id().to_string().as_bytes()) {
+        let _ = child.kill();
+        let _ = fs::remove_file(&pidfile);
+        return Err(format!("cannot write pid: {e}"));
+    }
     notify("Recording…", "Press the shortcut again to stop");
     Ok(())
 }
@@ -183,7 +221,7 @@ fn paste() -> bool {
 }
 
 fn stop(model: &str, models_dir: Option<&str>, lang: &str, beam: usize, no_paste: bool) -> Result<(), String> {
-    let dir = state_dir();
+    let dir = state_dir()?;
     let pcm_path = dir.join("dictate.pcm");
     let pidfile = dir.join("dictate.pid");
     let pid = read_pid().ok_or("recorder pid missing")?;

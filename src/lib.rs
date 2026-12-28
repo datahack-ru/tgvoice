@@ -1,6 +1,10 @@
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const MAX_AUDIO_SECONDS: usize = 30 * 60;
+const MAX_MODEL_BYTES: u64 = 256 * 1024 * 1024;
 
 pub use tinyasr::{DEFAULT_BEAM, Word};
 pub mod dictate;
@@ -108,30 +112,80 @@ pub fn srt_time(sec: f32) -> String {
 
 /// Decode any audio file to 16 kHz mono f32 PCM in [-1, 1] via ffmpeg.
 pub fn decode_audio(path: &Path) -> Result<Vec<f32>, String> {
-    if !path.exists() {
-        return Err(format!("file not found: {}", path.display()));
+    let meta = std::fs::metadata(path).map_err(|_| format!("file not found: {}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("not a regular file: {}", path.display()));
     }
-    let out = Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-i"])
-        .arg(path)
+    let path = path.canonicalize().map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
+    let mut child = Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file,pipe", "-i"])
+        .arg(&path)
         .args(["-vn", "-f", "s16le", "-ac", "1", "-ar", "16000", "-"])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("failed to run ffmpeg (is it installed?): {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "ffmpeg could not decode {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+    let mut stderr = child.stderr.take().ok_or("failed to capture ffmpeg stderr")?;
+    let err_thread = std::thread::spawn(move || {
+        let mut s = String::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let keep = (64 * 1024usize).saturating_sub(s.len()).min(n);
+                    if keep > 0 {
+                        s.push_str(&String::from_utf8_lossy(&buf[..keep]));
+                    }
+                }
+            }
+        }
+        s
+    });
+    let mut stdout = child.stdout.take().ok_or("failed to capture ffmpeg stdout")?;
+    let max_samples = MAX_AUDIO_SECONDS * 16_000;
+    let mut pcm = Vec::new();
+    let mut carry: Option<u8> = None;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = match stdout.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = err_thread.join();
+                return Err(format!("failed to read ffmpeg output: {e}"));
+            }
+        };
+        let mut slice = &buf[..n];
+        if let Some(c) = carry.take() {
+            pcm.push(i16::from_le_bytes([c, slice[0]]) as f32 / 32768.0);
+            slice = &slice[1..];
+        }
+        for c in slice.chunks_exact(2) {
+            pcm.push(i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0);
+        }
+        if slice.len() % 2 == 1 {
+            carry = Some(slice[slice.len() - 1]);
+        }
+        if pcm.len() > max_samples {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = err_thread.join();
+            return Err(format!("audio is longer than {} minutes", MAX_AUDIO_SECONDS / 60));
+        }
     }
-    if out.stdout.is_empty() {
+    let status = child.wait().map_err(|e| format!("failed to wait for ffmpeg: {e}"))?;
+    let stderr = err_thread.join().unwrap_or_default();
+    if !status.success() {
+        return Err(format!("ffmpeg could not decode {}: {}", path.display(), stderr.trim()));
+    }
+    if pcm.is_empty() {
         return Err(format!("no audio decoded from {}", path.display()));
     }
-    Ok(out
-        .stdout
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
-        .collect())
+    Ok(pcm)
 }
 
 fn cache_dir() -> PathBuf {
@@ -146,6 +200,14 @@ fn cache_dir() -> PathBuf {
 
 /// Resolve a model file in `dir`: use it directly, or gunzip `<name>.gz` into the cache.
 pub fn ensure_model(dir: &Path, file: &str) -> Result<PathBuf, String> {
+    if file.is_empty()
+        || file == "."
+        || file == ".."
+        || file.contains(['/', '\\'])
+        || Path::new(file).components().count() != 1
+    {
+        return Err(format!("invalid model file name: {file}"));
+    }
     let direct = dir.join(file);
     if direct.exists() {
         return Ok(direct);
@@ -156,15 +218,40 @@ pub fn ensure_model(dir: &Path, file: &str) -> Result<PathBuf, String> {
         std::fs::create_dir_all(&cache).map_err(|e| format!("cannot create cache dir: {e}"))?;
         let target = cache.join(file);
         if !target.exists() {
-            let status = Command::new("gunzip")
+            let mut child = Command::new("gunzip")
                 .arg("-c")
                 .arg(&gz)
-                .stdout(std::fs::File::create(&target).map_err(|e| e.to_string())?)
-                .status()
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
                 .map_err(|e| format!("failed to run gunzip: {e}"))?;
-            if !status.success() {
+            let mut stdout = child.stdout.take().ok_or("failed to capture gunzip output")?;
+            let mut out = std::fs::File::create(&target).map_err(|e| e.to_string())?;
+            let mut total = 0u64;
+            let mut buf = [0u8; 64 * 1024];
+            let mut too_big = false;
+            loop {
+                let n = match stdout.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                total += n as u64;
+                if total > MAX_MODEL_BYTES {
+                    too_big = true;
+                    let _ = child.kill();
+                    break;
+                }
+                out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            }
+            let status = child.wait().map_err(|e| format!("failed to wait for gunzip: {e}"))?;
+            if too_big || !status.success() {
                 let _ = std::fs::remove_file(&target);
-                return Err(format!("failed to unpack {}", gz.display()));
+                return Err(if too_big {
+                    format!("unpacked model exceeds {} MiB limit", MAX_MODEL_BYTES / (1024 * 1024))
+                } else {
+                    format!("failed to unpack {}", gz.display())
+                });
             }
         }
         return Ok(target);
@@ -282,6 +369,27 @@ pub fn transcribe_file(engine: &Engine, path: &Path, lang: &str, beam: usize) ->
     engine.transcribe_pcm(&name, &pcm, lang, beam)
 }
 
+fn safe_export_path(base: &Path, base_canon: &Path, rel: &str) -> Option<PathBuf> {
+    let rel_path = Path::new(rel);
+    if rel.is_empty()
+        || rel_path.is_absolute()
+        || rel_path.components().any(|c| {
+            matches!(c, Component::Prefix(_) | Component::RootDir | Component::ParentDir)
+        })
+    {
+        return None;
+    }
+    let canon = base.join(rel_path).canonicalize().ok()?;
+    if !canon.starts_with(base_canon) || !canon.is_file() {
+        return None;
+    }
+    Some(canon)
+}
+
+fn printable(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
 /// Transcribe every voice message of a Telegram Desktop chat export (`result.json` + `voice_messages/`).
 pub fn export_telegram(
     engine: &Engine,
@@ -301,6 +409,9 @@ pub fn export_telegram(
         .map_err(|e| format!("cannot read {}: {e}", result_path.display()))?;
     let root: Value = serde_json::from_str(&raw).map_err(|e| format!("invalid result.json: {e}"))?;
     let base = result_path.parent().unwrap_or(dir);
+    let base_canon = base
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve {}: {e}", base.display()))?;
     let messages = root.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
 
     // collect candidate voice files first
@@ -328,12 +439,12 @@ pub fn export_telegram(
     let total = items.len();
     let mut out = Vec::new();
     for (n, (msg_idx, rel, date, from)) in items.into_iter().enumerate() {
-        let path = base.join(&rel);
-        progress(n + 1, total, &rel);
-        if !path.exists() {
-            eprintln!("warning: missing file {rel}, skipped (message #{msg_idx})");
+        let shown = printable(&rel);
+        progress(n + 1, total, &shown);
+        let Some(path) = safe_export_path(base, &base_canon, &rel) else {
+            eprintln!("warning: missing or unsafe file {shown}, skipped (message #{msg_idx})");
             continue;
-        }
+        };
         match transcribe_file(engine, &path, lang, beam) {
             Ok(t) => out.push(json!({
                 "message_index": msg_idx,
@@ -345,7 +456,7 @@ pub fn export_telegram(
                 "text": t.text,
                 "words": t.words,
             })),
-            Err(e) => eprintln!("warning: {rel}: {e}"),
+            Err(e) => eprintln!("warning: {shown}: {}", printable(&e)),
         }
     }
     Ok(out)
@@ -387,6 +498,22 @@ mod tests {
     fn srt_time_formats() {
         assert_eq!(srt_time(0.0), "00:00:00,000");
         assert_eq!(srt_time(3661.5), "01:01:01,500");
+    }
+
+    #[test]
+    fn export_path_stays_inside_base() {
+        let base = std::env::temp_dir().join(format!("tgvoice-safe-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("inside.oga"), b"x").unwrap();
+        let outside = base.with_extension("outside");
+        std::fs::write(&outside, b"x").unwrap();
+        let base_canon = base.canonicalize().unwrap();
+        assert!(safe_export_path(&base, &base_canon, "inside.oga").is_some());
+        assert!(safe_export_path(&base, &base_canon, "../inside.oga").is_none());
+        assert!(safe_export_path(&base, &base_canon, &outside.to_string_lossy()).is_none());
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

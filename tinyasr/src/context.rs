@@ -18,6 +18,9 @@ pub const DEFAULT_CONTEXT_SCORE: f32 = 1.3;
 
 /// Maximum number of extracted phrases kept in a context graph.
 const MAX_PHRASES: usize = 32;
+/// Bounds on caller-supplied phrases so BPE DP stays linear in a small constant.
+const MAX_PHRASE_CHARS: usize = 64;
+const MAX_WORD_CHARS: usize = 32;
 
 #[derive(Clone, Debug)]
 struct Node {
@@ -55,7 +58,7 @@ impl ContextGraph {
         let mut seqs: Vec<Vec<u32>> = Vec::new();
         for &raw in phrases.iter().take(MAX_PHRASES * 2) {
             let trimmed = raw.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || trimmed.chars().count() > MAX_PHRASE_CHARS {
                 continue;
             }
             // Add original casing, lowercase, and title-case variants so cased models match mid-sentence & sentence-start.
@@ -306,6 +309,9 @@ impl<'a> BpeEncoder<'a> {
     fn encode_phrase(&self, phrase: &str) -> Option<Vec<u32>> {
         let mut out = Vec::new();
         for w in phrase.split_whitespace() {
+            if w.chars().count() > MAX_WORD_CHARS {
+                return None;
+            }
             let ids = self.encode_word(w)?;
             out.extend_from_slice(&ids);
         }
@@ -578,6 +584,20 @@ mod tests {
             let _ = cg.delta(u16::MAX, u32::MAX);
             let _ = cg.finalize(u16::MAX);
         }
+    }
+
+    #[test]
+    fn explicit_phrases_are_length_bounded() {
+        let pieces: Vec<String> = vec!["<blk>", "▁a", "b"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let allowed: Vec<u32> = (1..pieces.len() as u32).collect();
+        let huge = "a".repeat(10_000);
+        assert!(ContextGraph::from_phrases(&pieces, &allowed, &[huge.as_str()], 1.3).is_none());
+        let long_word = format!("ab {}", "a".repeat(33));
+        assert!(ContextGraph::from_phrases(&pieces, &allowed, &[long_word.as_str()], 1.3).is_none());
+        assert!(ContextGraph::from_phrases(&pieces, &allowed, &["aa"], 1.3).is_some());
     }
 
     #[test]

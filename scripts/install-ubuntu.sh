@@ -42,14 +42,17 @@ fi
 if command -v gsettings >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 \
     && gsettings list-schemas 2>/dev/null | grep -q '^org.gnome.settings-daemon.plugins.media-keys$'; then
     python3 - "$BIN_DIR/tgvoice" "$KEY" <<'PY'
-import subprocess, sys
+import ast, subprocess, sys
 binpath, key = sys.argv[1], sys.argv[2]
 schema = 'org.gnome.settings-daemon.plugins.media-keys'
 slot = '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/tgvoice-dictate/'
 try:
-    cur = eval(subprocess.check_output(['gsettings', 'get', schema, 'custom-keybindings'], text=True).strip())
+    cur = ast.literal_eval(subprocess.check_output(['gsettings', 'get', schema, 'custom-keybindings'], text=True).strip())
+    if not isinstance(cur, list):
+        cur = []
 except Exception:
     cur = []
+cur = [x for x in cur if isinstance(x, str)]
 if slot not in cur:
     cur.append(slot)
     subprocess.check_call(['gsettings', 'set', schema, 'custom-keybindings', str(cur)])
