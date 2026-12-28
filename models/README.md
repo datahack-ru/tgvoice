@@ -26,3 +26,6 @@ Files needed for a pack `<name>`:
 
 Packs and checksums come from
 [huggingface.co/TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR/tree/main/models).
+`fetch-models.sh` pins a repository revision and verifies SHA-256 checksums
+from its built-in manifest before keeping a download; mismatched existing
+`.gz` files are rejected.

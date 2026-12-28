@@ -91,7 +91,9 @@ in `./models` when present, or wherever `--models-dir` / `TINYASR_MODELS` points
 
 Available packs and checksums:
 [huggingface.co/TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR/tree/main/models).
-The repo's `models/README.md` lists the required files. Models are
+`fetch-models.sh` pins a TinyASR revision and verifies each downloaded `.gz`
+file's SHA-256 checksum before installing it; unpacked models are capped at
+256 MiB. The repo's `models/README.md` lists the required files. Models are
 GPL-3.0-or-later and not committed here.
 
 ## Usage
@@ -145,7 +147,10 @@ tgvoice dictate --no-paste --lang en
 
 ### Dictation details
 
-- State lives in `$XDG_RUNTIME_DIR/tgvoice/` (`dictate.pid`, `dictate.pcm`).
+- State lives in `$XDG_RUNTIME_DIR/tgvoice/` (`dictate.pid`, `dictate.pcm`),
+  falling back to `~/.local/state/tgvoice/` when `XDG_RUNTIME_DIR` is unset.
+  The directory is private (`0700`) and checked for ownership; there is no
+  shared `/tmp` fallback.
 - Recording is raw 16 kHz mono s16le from `parecord`, falling back to `arecord`.
 - On stop, TinyASR transcribes, `xclip` copies (fallback `wl-copy`), the
   clipboard is polled until it serves the transcript, then `ydotool` presses
@@ -161,7 +166,9 @@ tgvoice dictate --no-paste --lang en
 ## How it works
 
 1. `ffmpeg` decodes input to 16 kHz mono PCM (Telegram voice messages are
-   48 kHz OGG/Opus). Dictation records raw PCM directly at 16 kHz.
+   48 kHz OGG/Opus; audio longer than 30 minutes is rejected). Dictation records
+   raw PCM directly at 16 kHz. Telegram export voice paths are confined to the
+   export directory.
 2. TinyASR `Transcription` runs full-context beam search with Silero VAD and
    optional `tinypar` paragraph formatting; long audio is decoded piecewise.
 3. `tinylid` detects the spoken language when `--lang auto`.

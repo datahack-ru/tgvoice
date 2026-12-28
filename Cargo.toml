@@ -1,6 +1,6 @@
 [package]
 name = "tgvoice"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Offline voice dictation and Telegram voice-message transcription powered by TinyASR"
 repository = "https://github.com/datahack-ru/tgvoice"
